@@ -5,7 +5,7 @@ TEMPLATE = app
 
 # OpenCV 5 (Arch ships headers under /usr/include/opencv5, no .pc file)
 INCLUDEPATH += /usr/include/opencv5
-LIBS += -lopencv_core -lopencv_imgproc -lopencv_videoio -lopencv_geometry
+LIBS += -lopencv_core -lopencv_imgproc -lopencv_videoio -lopencv_geometry -lopencv_imgcodecs
 
 SOURCES += \
     src/main.cpp \

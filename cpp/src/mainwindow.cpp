@@ -1,11 +1,14 @@
 #include "mainwindow.h"
 
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QMessageBox>
@@ -102,6 +105,10 @@ void MainWindow::buildUi() {
     toggleBtn_->setMinimumHeight(30);
     connect(toggleBtn_, &QPushButton::clicked, this, &MainWindow::toggleStream);
     sideV->addWidget(toggleBtn_);
+    loadImgBtn_ = new QPushButton(QStringLiteral("📂  LOAD IMAGE..."));
+    loadImgBtn_->setMinimumHeight(28);
+    connect(loadImgBtn_, &QPushButton::clicked, this, &MainWindow::browseImageFile);
+    sideV->addWidget(loadImgBtn_);
     sideV->addSpacing(6);
 
     sideV->addWidget(new QLabel(QStringLiteral("Camera")));
@@ -462,6 +469,32 @@ void MainWindow::renderStill() {
         pipeline_[selected_].type == QStringLiteral("binary")) {
         panel_->setHist(QVector<int>(r.hist.begin(), r.hist.end()), r.thresh);
     }
+}
+
+void MainWindow::browseImageFile() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Load Still Image"), QStringLiteral(""),
+        QStringLiteral("Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp);;All Files (*)"));
+    if (!path.isEmpty())
+        loadImageFile(path);
+}
+
+bool MainWindow::loadImageFile(const QString& path) {
+    cv::Mat img = cv::imread(path.toStdString(), cv::IMREAD_COLOR);
+    if (img.empty()) {
+        QMessageBox::warning(this, QStringLiteral("opencam"),
+                             QStringLiteral("Failed to decode image:\n%1").arg(path));
+        return false;
+    }
+    if (streaming_)
+        stopStream();
+    stillImagePath_ = QFileInfo(path).absoluteFilePath();
+    lastRaw_ = img;
+    pathLabel_->setText(QStringLiteral("Path: %1").arg(stillImagePath_));
+    statusLbl_->setText(QStringLiteral("Still image — %1 (filters editable)")
+                           .arg(QFileInfo(path).fileName()));
+    renderStill();
+    return true;
 }
 
 void MainWindow::toggleStream() {

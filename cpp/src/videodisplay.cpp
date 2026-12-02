@@ -6,7 +6,7 @@
 
 VideoDisplay::VideoDisplay(const Palette& pal, QWidget* parent)
     : QWidget(parent),
-      placeholder_(QStringLiteral("No stream — select camera and press Start")),
+      placeholder_(QStringLiteral("No stream — select camera and press Start, or load a still image")),
       bg_(pal.darkBg),
       border_(pal.border),
       muted_(pal.muted) {

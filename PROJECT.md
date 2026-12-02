@@ -56,3 +56,46 @@
 - Will user provide a specific C-mount USB cam for testing? (use mock frames if none)
 - Should preview be resizable or fixed max size for setup focus work?
 - Include sharpness metric or just the specified filters?
+
+## Session log (production fix)
+- 2026-11-09: Production fix for "OpenCam will not open". Three root causes fixed in install.sh:
+  1. Stale `python3 app.py` process holding /tmp/opencam.lock — killed, lock removed. run.sh's single-instance flock guard would fail if a ghost process held the lock.
+  2. `run.sh` (and app.py, cpp/build.sh, install.sh) lost executable file mode. GLib's desktop app info loader (gtk-launch/gio launch used by the app menu via uwsm) refuses to load a .desktop file unless the Exec target exists AND is executable. Fixed by adding `chmod +x` step in install.sh [2/5] and restoring git file modes (100755).
+  3. `XDG_DATA_DIRS=/usr/local/share:/usr/share` excludes ~/.local/share, so gtk-launch cannot find user-installed .desktop files in ~/.local/share/applications/. Fixed by appending `export XDG_DATA_DIRS="$HOME/.local/share:$XDG_DATA_DIRS"` to ~/.bashrc in install.sh [5/5]. User must log out and back in (or restart Hyprland) after first install.
+- Verified: `bash install.sh` runs clean (7 steps), `gtk-launch opencam` opens native Wayland window, `gio launch opencam.desktop` opens native Wayland window, `bash run.sh` opens native Wayland window. System left clean (no opencam processes, lock free).
+
+## Session log (GigE camera support)
+- 2026-11-10: Added GigE / GenICam camera support to OpenCam.
+  - Added optional Aravis import (gi.repository.Aravis 0.10) with graceful fallback — app works without Aravis (USB only).
+  - Added `list_gige_cameras()` — discovers GigE Vision cameras on the network via Aravis, returns (idx, label, ip, mac_normalized).
+  - Added `KNOWN_GIGE_CAMERAS` dict — pre-configured STCMBS43POE (MAC d47c443012c7) maps to friendly label.
+  - Added `normalize_mac()` — normalizes MAC addresses with/without separators to lowercase hex.
+  - Added `GigECameraWorker(QObject)` — QThread-based frame acquisition from GigE camera via Aravis stream buffers. Converts Mono8/Mono10/Mono12/RGB8/BGR8/YUV422 pixel formats to BGR for OpenCV pipeline reuse.
+  - Modified `MainWindow`: cam_type ("v4l2"/"gige"), gige_cameras list, camera type selector in UI, GigE IP/MAC fields, Discover button, `_start_stream()` creates CameraWorker or GigECameraWorker as appropriate.
+  - install.sh: added PyGObject pip install step, LD_LIBRARY_PATH + GI_TYPELIB_PATH to ~/.bashrc, Aravis system dependency documentation.
+  - requirements.txt: added PyGObject>=3.40, documented aravis system dependency.
+  - Verified: py_compile OK, module import OK (_HAS_ARAVIS=True), offscreen smoke test OK (no crash, no errors).
+  - Aravis installed to ~/.local/lib and ~/.local/share/gir-1.0/ (from yay build cache + manual copy). run.sh sets LD_LIBRARY_PATH and GI_TYPELIB_PATH.
+  - For production/system-wide install: `yay -S --needed aravis gobject-introspection` (needs sudo), then re-run install.sh.
+  - BUG FIX: `_populate_cameras()` did not reset `current_path`/`current_mac` when no cameras were found, so switching from V4L2 to GigE with no cameras left `current_path = "/dev/video0"`. Fixed by explicitly setting `current_path = ""`, `current_mac = ""`, `current_cam = -1` in the empty-camera branches.
+  - TODO: Test with real STCMBS43POE camera (MAC d47c443012c7) on POE switch network.
+  - BLOCKER: Camera not reachable on network. Tried:
+    * Ping sweep 192.168.1.0/24 — camera not responding
+    * Link-local scan 169.254.x.x — no response
+    * GigE Vision discovery (Aravis update_device_list) — 0 devices found
+    * Direct Aravis Device.open_device() on common IPs — all refused
+    * Broadcast ping — other devices respond, camera does not
+    * MAC d4:7c:44:30:12:c7 not found in ARP table
+    * UFW disabled (ENABLED=no in /etc/ufw/ufw.conf) — not a firewall issue
+  - PC USB Ethernet (enp0s20f0u2u4i5, IP 192.168.1.86) has link up
+  - Camera connected to unmanaged switch (PC on port 1, camera on port 2)
+  - Possible causes: camera still booting, no DHCP server (camera has no IP), static IP on different subnet, bad cable/port, camera hardware issue
+  - Next: check camera LEDs, wait longer for boot, try direct PC-to-camera connection, check if camera has web interface or config tool
+- 2026-12-01: Added Still Image (cameraless) mode to both Python (`app.py`) and C++ (`cpp/src/`).
+  - Delegated implementation to `@coder` subagent on Strata (`http://192.168.1.207:8080/v1`); supervised and fixed 1 visibility placement in `cpp/src/mainwindow.h` (`loadImageFile` moved from `protected:` to `public:`).
+  - Sidebar now has a `📂  LOAD IMAGE...` button right below Start/Stop Stream, plus a third camera type option `Still Image (File)` (`"image"`).
+  - `MainWindow.load_image_file(path)` decodes any image via `cv2.imread(path, cv2.IMREAD_COLOR)`, stops active streams if running, populates `self.last_raw`, switches `cam_type` to `"image"`, updates `path_label` and `status_lbl`, and runs `_render_still()` so the entire filter pipeline (add/remove/reorder, cumulative 1..N stage preview, live histogram, rotate canvas transpose, size readout) works identically without a camera attached.
+  - Also supports passing an image path on the command line (`./run.sh path/to/image.png` or `./cpp/build/opencam path/to/image.png`).
+  - Verified: `py_compile` OK, offscreen cameraless test (`STILL_IMAGE_MODE_ALL_PASS` — verified loading `screenshots/opencam_penny_raw.png` with 0 cameras, size `1027 × 1884`, chaining Gaussian → Canny → Rotate 90° transpose to `1884 × 1027`, stepping back up the filter stack), CLI image boot test OK, C++ rebuild clean (`-lopencv_imgcodecs`), C++ `--self-test` OK (`chain_ms=45.35`), C++ CLI image boot OK, CIFS check clean.
+  - UI fix: kept `btn_toggle` strictly as `▶  START STREAM` (muted/disabled while in `Still Image (File)` mode, re-enabled when switching back to USB/GigE) so `btn_load_image` (`📂  LOAD IMAGE...`) is the only Load Image button on screen. Verified via offscreen widget check (`SINGLE_LOAD_BUTTON_VERIFIED`) and live user verification.
+  - Bumped version to `0.2` (`APP_VERSION = "0.2"` in `app.py`, `cpp/src/version.h`, `README.md`), committed all changes (Still Image cameraless mode, GigE/GenICam camera support, desktop launcher production fixes), tagged `v0.2`, and published the `v0.2` release on GitHub (`jc-9/opencam`).

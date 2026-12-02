@@ -43,4 +43,9 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# Aravis (GigE) library and typelib paths — needed for GigE camera support.
+# Installed to ~/.local by install.sh when building aravis from AUR.
+export LD_LIBRARY_PATH="$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+export GI_TYPELIB_PATH="$HOME/.local/share/gir-1.0:${GI_TYPELIB_PATH:-}"
+
 exec "$PY" app.py "$@"

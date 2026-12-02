@@ -144,5 +144,10 @@ int main(int argc, char** argv) {
 
     MainWindow win;
     win.show();
+    if (argc > 1) {
+        const QString arg = QString::fromLocal8Bit(argv[1]);
+        if (!arg.startsWith(QStringLiteral("-")))
+            win.loadImageFile(arg);
+    }
     return app.exec();
 }

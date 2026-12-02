@@ -1,3 +1,8 @@
 PyQt6>=6.6
 opencv-python-headless>=4.8
 numpy>=1.26
+PyGObject>=3.40
+
+# System dependencies for GigE / GenICam camera support (Aravis):
+#   yay -S --needed aravis gobject-introspection   (AUR package, needs root)
+# Without aravis, GigE camera mode is unavailable; USB V4L2 cameras still work.

@@ -26,6 +26,7 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
+    bool loadImageFile(const QString& path);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -40,6 +41,7 @@ private slots:
 
 private:
     void buildUi();
+    void browseImageFile();
     void applyStyles();
     void compactButton(QPushButton* btn);
     void populateCameras();
@@ -75,6 +77,8 @@ private:
     QThread* thread_ = nullptr;
 
     QPushButton* toggleBtn_ = nullptr;
+    QPushButton* loadImgBtn_ = nullptr;
+    QString stillImagePath_;
     QComboBox* camCombo_ = nullptr;
     QLabel* pathLabel_ = nullptr;
     QComboBox* addCombo_ = nullptr;

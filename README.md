@@ -1,4 +1,4 @@
-# opencam — v0.1
+# opencam — v0.2
 
 Beautiful, clean Omarchy-style tool for setting up USB webcams with manual C-mount lenses.
 
@@ -64,7 +64,8 @@ python3 -m venv --system-site-packages venv
 Menus live in a left sidebar (vertical stack, ready for more dropdowns):
 
 - **▶ START STREAM / ⏹ STOP STREAM** — toggle (full-width in sidebar)
-- **Camera** dropdown — auto-detected V4L2 (USB first). Shows **Path: /dev/videoX** explicitly below it. Robust autodetection via v4l2-ctl + fallback.
+- **📂 LOAD IMAGE...** button (or **Still Image (File)** in the Camera type dropdown) — load any image file (`*.png`, `*.jpg`, `*.bmp`, `*.tif`, `*.webp`) from disk and apply/stack filters without any camera connected. Also supports passing an image path on the CLI (`./run.sh path/to/image.png`).
+- **Camera** dropdown — auto-detected V4L2 (USB first), GigE (GenICam), or Still Image (File). Shows **Path: /dev/videoX** (or loaded file path) explicitly below it. Robust autodetection via v4l2-ctl + fallback.
 - **Add Filter** dropdown + **Add** button — appends a filter to the pipeline
 - **Applied Filters** list — unnumbered `No Filter — raw base` pinned at the top (the raw frame every stack starts from; not a choice, can't be moved or removed), then numbered filters: "1. Gaussian Smoothing", "2. Binary Threshold", ... Select an entry to edit it in the right panel; **✕ / ↑ / ↓** buttons remove / reorder it (nothing can move above the raw base).
 - **Numbered pipeline label** above the preview — "Raw → 1:Gaussian → [2:Binary] → 3:Sobel" shows the applied order on screen; brackets mark the viewed stage.

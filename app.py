@@ -22,14 +22,43 @@ from PyQt6.QtGui import (
     QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPalette
 )
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
-    QSizePolicy, QListWidget, QListWidgetItem, QScrollArea
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QSizePolicy, QListWidget, QListWidgetItem, QScrollArea, QFileDialog
 )
 
 import tomllib
 
-APP_VERSION = "0.1"
+APP_VERSION = "0.2"
+
+# ---------------------------------------------------------------------------
+# GigE / GenICam camera support (Aravis)
+# ---------------------------------------------------------------------------
+# Aravis is a Glib/GObject-based library for GenICam / GigE Vision cameras.
+# System dependency: yay -S --needed aravis gobject-introspection  (AUR package, needs sudo)
+# Python dependency: pip install PyGObject (already in requirements via system)
+# Without Aravis, GigE camera mode is unavailable and the app falls back to V4L2 USB only.
+# NOTE: Building aravis with yay is not enough — the final `pacman -U` install step
+# requires sudo. If you see "Aravis library not available", run:
+#   yay -S --needed aravis gobject-introspection
+# and enter your sudo password when prompted.
+# This code targets Aravis 0.10 API (gi.require_version "Aravis", "0.10").
+_HAS_ARAVIS = False
+try:
+    import gi
+    gi.require_version("Aravis", "0.10")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Aravis, GLib
+    # Aravis 0.10: no init() needed; use update_device_list() instead
+    _HAS_ARAVIS = True
+except Exception:
+    _HAS_ARAVIS = False
+
+# Known GigE cameras — pre-configured entries for quick setup.
+# Format: mac_normalized -> (label, model)
+KNOWN_GIGE_CAMERAS = {
+    "d47c443012c7": ("STCMBS43POE", "Sentech STCMBS43POE GigE POE"),
+}
 
 def load_omarchy_palette() -> dict:
     """Load colors from active Omarchy theme for full compatibility."""
@@ -155,6 +184,57 @@ def list_usb_cameras() -> list[Tuple[int, str, str]]:
         return -s
     cameras.sort(key=score)
     return cameras
+
+
+def list_gige_cameras() -> list[Tuple[int, str, str, str]]:
+    """Discover GigE Vision cameras on the network using Aravis/GenICam.
+
+    Returns list of (index, label, ip_address, mac_address_normalized).
+    mac_address_normalized is lowercase hex without separators (e.g. "d47c443012c7").
+    Requires Aravis library: yay -S --needed aravis gobject-introspection (AUR)
+    """
+    cameras: list[Tuple[int, str, str, str]] = []
+    if not _HAS_ARAVIS:
+        return cameras
+
+    try:
+        # Aravis 0.10 API: update device list, then query by index
+        Aravis.update_device_list()
+        n_devices = Aravis.get_n_devices()
+        for i in range(n_devices):
+            dev_id = Aravis.get_device_id(i)
+            try:
+                device = Aravis.Device.new(dev_id)
+                if device is None:
+                    continue
+                try:
+                    vendor = device.get_string_feature_value("DeviceVendorName") or "Unknown"
+                    model = device.get_string_feature_value("DeviceModelName") or "GigE Camera"
+                    ip = device.get_string_feature_value("GevDeviceIPAddress") or "0.0.0.0"
+                    mac = device.get_string_feature_value("GevDeviceMACAddress") or ""
+                    mac_norm = normalize_mac(mac)
+
+                    known_label, known_full = KNOWN_GIGE_CAMERAS.get(
+                        mac_norm, (model, f"{vendor} {model}")
+                    )
+                    label = f"{known_full}  ({ip})"
+                    cameras.append((i, label, ip, mac_norm))
+                finally:
+                    try:
+                        device.close()
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    return cameras
+
+
+def normalize_mac(mac: str) -> str:
+    """Normalize a MAC address to lowercase hex without separators."""
+    return mac.replace(":", "").replace("-", "").replace(".", "").lower()
 
 
 def frame_to_qimage(frame: np.ndarray) -> QImage:
@@ -405,13 +485,243 @@ class CameraWorker(QObject):
         self.running = False
 
 
+class GigECameraWorker(QObject):
+    """Acquires frames from a GigE Vision camera via Aravis/GenICam.
+
+    Runs in a QThread. Emits QImage frames just like CameraWorker so the
+    same filter pipeline, histogram, and still-frame logic can be reused.
+    """
+
+    frame_ready = pyqtSignal(QImage, object)
+    error = pyqtSignal(str)
+    fps_ready = pyqtSignal(float)
+    finished = pyqtSignal()
+
+    def __init__(
+        self,
+        ip_address: str,
+        mac_address: str = "",
+        pipeline: list | None = None,
+        selected_idx: int = -1,
+    ):
+        super().__init__()
+        self.ip_address = ip_address
+        self.mac_address = normalize_mac(mac_address) if mac_address else ""
+        self.pipeline = list(pipeline) if pipeline else []
+        self.selected_idx = selected_idx
+        self.running = False
+        self.mutex = QMutex()
+        self.device = None  # Aravis.Device
+        self.stream = None  # Aravis.Stream
+        self.buffers = []  # list of Aravis.Buffer
+        self.frame_count = 0
+        self.last_fps_time = time.time()
+        self.last_frame_count = 0
+        self.last_raw = None  # last raw BGR frame (numpy)
+
+    # -- settings ---------------------------------------------------------
+
+    @pyqtSlot(str, str, list, int)
+    def update_settings(self, ip_address: str, mac_address: str,
+                        pipeline: list, selected_idx: int = -1):
+        with QMutexLocker(self.mutex):
+            need_restart = ip_address != self.ip_address
+            self.ip_address = ip_address
+            self.mac_address = normalize_mac(mac_address) if mac_address else ""
+            self.pipeline = list(pipeline) if pipeline else []
+            self.selected_idx = selected_idx
+            if need_restart and self.running:
+                self._restart_capture()
+
+    # -- capture lifecycle ------------------------------------------------
+
+    def _restart_capture(self):
+        self._close_capture()
+        self._open_capture()
+
+    def _open_capture(self):
+        if not _HAS_ARAVIS:
+            self.error.emit(
+                "Aravis library not available. Install from AUR:\n"
+                "  yay -S --needed aravis gobject-introspection  (enter sudo password when prompted)\n"
+                "Then re-run install.sh. Without aravis, GigE mode is unavailable; USB V4L2 still works."
+            )
+            return
+        try:
+            # Aravis 0.10 API: update device list, then find by IP
+            Aravis.update_device_list()
+            n_devices = Aravis.get_n_devices()
+            for i in range(n_devices):
+                dev_id = Aravis.get_device_id(i)
+                try:
+                    dev = Aravis.Device.new(dev_id)
+                    if dev is None:
+                        continue
+                    try:
+                        ip = dev.get_string_feature_value("GevDeviceIPAddress") or ""
+                        mac = normalize_mac(
+                            dev.get_string_feature_value("GevDeviceMACAddress") or ""
+                        )
+                        if ip == self.ip_address:
+                            self.device = dev
+                            return
+                    finally:
+                        if self.device is None:
+                            # Not our device — release it
+                            try:
+                                dev.close()
+                            except Exception:
+                                pass
+                except Exception:
+                    continue
+
+            if self.device is None:
+                self.error.emit(
+                    f"GigE camera not found at {self.ip_address}. "
+                    "Check the camera is powered and on the same subnet."
+                )
+                return
+
+            self.stream = self.device.create_stream(None, None)
+            payload = self.device.get_payload()
+            n_buffers = 4
+            for _ in range(n_buffers):
+                buf = Aravis.Buffer.new_allocate(payload)
+                self.stream.push_buffer(buf)
+                self.buffers.append(buf)
+
+            self.device.start_acquisition()
+
+        except Exception as exc:
+            self.error.emit(f"Failed to open GigE camera: {exc}")
+            self.device = None
+            self.stream = None
+
+    def _close_capture(self):
+        if self.device:
+            try:
+                self.device.stop_acquisition()
+            except Exception:
+                pass
+            self.device = None
+        self.stream = None
+        self.buffers = []
+
+    # -- main loop --------------------------------------------------------
+
+    def run(self):
+        self.running = True
+        self._open_capture()
+        if not self.device:
+            self.running = False
+            return
+
+        while self.running:
+            if not self.device or not self.stream:
+                self.error.emit("GigE camera disconnected")
+                break
+
+            try:
+                # try_pop_buffer timeout: 1 second in nanoseconds? Aravis uses
+                # nanoseconds in C; GI binding typically accepts nanoseconds too.
+                buffer = self.stream.try_pop_buffer(1_000_000_000)
+                if buffer is None:
+                    continue
+
+                try:
+                    data = buffer.get_data()
+                    width = buffer.get_image_width()
+                    height = buffer.get_image_height()
+                    if width <= 0 or height <= 0:
+                        self.stream.push_buffer(buffer)
+                        continue
+
+                    pixel_format = (
+                        self.device.get_enum_feature_value("PixelFormat") or "Mono8"
+                    )
+
+                    frame = self._buffer_to_bgr(data, width, height, pixel_format)
+                    if frame is None:
+                        self.stream.push_buffer(buffer)
+                        continue
+                finally:
+                    self.stream.push_buffer(buffer)
+
+                with QMutexLocker(self.mutex):
+                    pipe = list(self.pipeline)
+                    sel_idx = self.selected_idx
+
+                upto = sel_idx if 0 <= sel_idx < len(pipe) else None
+                display, hist_data = apply_pipeline(frame, pipe, sel_idx, upto=upto)
+                self.last_raw = frame
+                qimg = frame_to_qimage(display)
+
+                self.frame_count += 1
+                now = time.time()
+                if now - self.last_fps_time >= 1.0:
+                    fps = (self.frame_count - self.last_frame_count) / (
+                        now - self.last_fps_time
+                    )
+                    self.fps_ready.emit(round(fps, 1))
+                    self.last_fps_time = now
+                    self.last_frame_count = self.frame_count
+
+                self.frame_ready.emit(qimg, hist_data)
+
+            except Exception as exc:
+                self.error.emit(f"Frame capture error: {exc}")
+                break
+
+        self._close_capture()
+        self.finished.emit()
+
+    def stop(self):
+        self.running = False
+
+    # -- helpers ----------------------------------------------------------
+
+    @staticmethod
+    def _buffer_to_bgr(data, width: int, height: int,
+                       pixel_format: str):
+        """Convert an Aravis buffer to a BGR numpy array for OpenCV."""
+        try:
+            pf = pixel_format.upper()
+            if pf in ("MONO8", "MONO"):
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width)
+                return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            if pf in ("MONO10", "MONO10PACKED"):
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width)
+                arr = (arr.astype(np.uint16) >> 2).astype(np.uint8)
+                return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            if pf in ("MONO12", "MONO12PACKED"):
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width)
+                arr = (arr.astype(np.uint16) >> 4).astype(np.uint8)
+                return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            if pf in ("RGB8", "BGR8"):
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+                if pf == "RGB8":
+                    arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+                return arr.copy()
+            if pf in ("YUV422", "YUV422_PACKED"):
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 2)
+                return cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_YUYV)
+            # Fallback: try RGB888
+            expected = height * width * 3
+            flat = np.frombuffer(data, dtype=np.uint8)
+            if flat.size >= expected:
+                return flat[:expected].reshape(height, width, 3).copy()
+        except Exception:
+            return None
+        return None
+
+
 class VideoDisplay(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(320, 240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._pixmap: Optional[QPixmap] = None
-        self._placeholder = "No stream — select camera and press Start"
+        self._placeholder = "No stream — select camera and press Start, or load a still image"
         self.setStyleSheet(f"background: {DARK_BG}; border: 1px solid {BORDER}; border-radius: 6px;")
 
     def set_frame(self, qimg: QImage):
@@ -1044,16 +1354,20 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(820, 520)
         self.resize(980, 620)
 
+        self.cam_type = "v4l2"  # "v4l2" or "gige"
         self.cameras = list_usb_cameras()
+        self.gige_cameras = list_gige_cameras() if _HAS_ARAVIS else []
         self.current_cam = self.cameras[0][0] if self.cameras else 0
         self.current_path = self.cameras[0][2] if self.cameras else ""
+        self.current_mac = ""  # MAC address for GigE cameras
         # The stack always opens with a pinned "No Filter" stage at the top so
         # the raw frame is one click away. It cannot be removed or moved.
         self.pipeline = [{"type": "none", "name": "No Filter", "params": {}}]
         self.selected_idx = 0
         self.streaming = False
         self.last_raw: Optional[np.ndarray] = None  # frozen raw frame for stopped-stream editing
-        self.worker: Optional[CameraWorker] = None
+        self.still_image_path: str = ""  # absolute path of a loaded still image
+        self.worker = None  # CameraWorker or GigECameraWorker
         self.thread: Optional[QThread] = None
 
         self._build_ui()
@@ -1100,9 +1414,23 @@ class MainWindow(QMainWindow):
         self.btn_toggle.clicked.connect(self._toggle_stream)
         side_v.addWidget(self.btn_toggle)
 
+        self.btn_load_image = QPushButton("📂  LOAD IMAGE...")
+        self.btn_load_image.setMinimumHeight(28)
+        self.btn_load_image.clicked.connect(self._browse_image_file)
+        side_v.addWidget(self.btn_load_image)
+
         side_v.addSpacing(6)
 
         side_v.addWidget(QLabel("Camera"))
+        # Camera type selector: USB V4L2 vs GigE GenICam
+        self.cam_type_combo = QComboBox()
+        self.cam_type_combo.addItem("USB (V4L2)", "v4l2")
+        self.cam_type_combo.addItem("GigE (GenICam)", "gige")
+        self.cam_type_combo.addItem("Still Image (File)", "image")
+        self.cam_type_combo.setMinimumWidth(210)
+        self.cam_type_combo.currentIndexChanged.connect(self._on_cam_type_changed)
+        side_v.addWidget(self.cam_type_combo)
+
         self.cam_combo = QComboBox()
         self.cam_combo.setMinimumWidth(210)
         self.cam_combo.currentIndexChanged.connect(self._on_cam_changed)
@@ -1111,6 +1439,38 @@ class MainWindow(QMainWindow):
         self.path_label = QLabel("Path: —")
         self.path_label.setStyleSheet(f"color: {MUTED}; font: 8pt monospace;")
         side_v.addWidget(self.path_label)
+
+        # GigE-specific controls (hidden/shown based on camera type)
+        self.gige_group = QFrame()
+        gige_layout = QVBoxLayout(self.gige_group)
+        gige_layout.setContentsMargins(0, 4, 0, 0)
+        gige_layout.setSpacing(3)
+        gige_ip_h = QHBoxLayout()
+        gige_ip_h.addWidget(QLabel("IP:"))
+        self.gige_ip_edit = QLineEdit()
+        self.gige_ip_edit.setPlaceholderText("e.g. 192.168.1.100")
+        self.gige_ip_edit.setMinimumWidth(120)
+        gige_ip_h.addWidget(self.gige_ip_edit)
+        gige_layout.addLayout(gige_ip_h)
+        gige_mac_h = QHBoxLayout()
+        gige_mac_h.addWidget(QLabel("MAC:"))
+        self.gige_mac_edit = QLineEdit()
+        self.gige_mac_edit.setPlaceholderText("e.g. d47c443012c7")
+        self.gige_mac_edit.setMinimumWidth(120)
+        gige_mac_h.addWidget(self.gige_mac_edit)
+        gige_layout.addLayout(gige_mac_h)
+        gige_btn_h = QHBoxLayout()
+        self.gige_discover_btn = QPushButton("Discover GigE Cameras")
+        self.gige_discover_btn.setStyleSheet(self._compact_btn_style())
+        self.gige_discover_btn.clicked.connect(self._discover_gige_cameras)
+        gige_btn_h.addWidget(self.gige_discover_btn)
+        self.gige_refresh_lbl = QLabel("")
+        self.gige_refresh_lbl.setStyleSheet(f"color: {MUTED}; font: 7pt monospace;")
+        gige_btn_h.addWidget(self.gige_refresh_lbl)
+        gige_btn_h.addStretch()
+        gige_layout.addLayout(gige_btn_h)
+        self.gige_group.setVisible(False)
+        side_v.addWidget(self.gige_group)
 
         side_v.addSpacing(4)
 
@@ -1239,6 +1599,8 @@ class MainWindow(QMainWindow):
         """
 
     def _update_toggle_style(self):
+        is_image_mode = getattr(self, "cam_type", "v4l2") == "image"
+        self.btn_toggle.setEnabled(not is_image_mode)
         if self.streaming:
             self.btn_toggle.setText("⏹  STOP STREAM")
             self.btn_toggle.setStyleSheet(f"""
@@ -1247,6 +1609,14 @@ class MainWindow(QMainWindow):
                     border-radius: 4px; padding: 6px 14px; font: bold 10pt monospace;
                 }}
                 QPushButton:hover {{ background: #4a2f2f; }}
+            """)
+        elif is_image_mode:
+            self.btn_toggle.setText("▶  START STREAM")
+            self.btn_toggle.setStyleSheet(f"""
+                QPushButton {{
+                    background: {DARK_BG}; color: {MUTED}; border: 1px solid {BORDER};
+                    border-radius: 4px; padding: 6px 14px; font: 10pt monospace;
+                }}
             """)
         else:
             self.btn_toggle.setText("▶  START STREAM")
@@ -1261,44 +1631,152 @@ class MainWindow(QMainWindow):
     def _populate_cameras(self):
         self.cam_combo.blockSignals(True)
         self.cam_combo.clear()
-        if not self.cameras:
-            self.cam_combo.addItem("No cameras found", (-1, ""))
-            self.status_lbl.setText("No V4L2 cameras detected")
-            self.path_label.setText("Path: —")
+
+        if self.cam_type == "image":
+            self.gige_group.setVisible(False)
+            self.cam_combo.setEnabled(False)
+            if self.still_image_path:
+                base = os.path.basename(self.still_image_path)
+                self.cam_combo.addItem(f"Image: {base}", (-1, self.still_image_path))
+                self.path_label.setText(f"Path: {self.still_image_path}")
+                self.status_lbl.setText(f"Still image — {base} (filters editable)")
+            else:
+                self.cam_combo.addItem("No image loaded — click Load Image", (-1, ""))
+                self.path_label.setText("Path: —")
+                self.status_lbl.setText("Still Image mode — load an image file")
+            self.current_cam = -1
+            self.current_path = self.still_image_path
+            self.current_mac = ""
+        elif self.cam_type == "gige":
+            self.cam_combo.setEnabled(True)
+            cam_list = self.gige_cameras
+            self.gige_group.setVisible(_HAS_ARAVIS)
+            if not _HAS_ARAVIS:
+                self.cam_combo.addItem("GigE unavailable — install aravis", (-1, "", ""))
+                self.status_lbl.setText("Aravis not installed")
+                self.path_label.setText("Path: —")
+                self.current_cam = -1
+                self.current_path = ""
+                self.current_mac = ""
+            elif not cam_list:
+                self.cam_combo.addItem("No GigE cameras found", (-1, "", ""))
+                self.status_lbl.setText("No GigE cameras detected")
+                self.path_label.setText("Path: —")
+                self.current_cam = -1
+                self.current_path = ""
+                self.current_mac = ""
+            else:
+                for idx, label, ip, mac in cam_list:
+                    display = f"{label}   ({ip})"
+                    self.cam_combo.addItem(display, (idx, ip, mac))
+                self.cam_combo.setCurrentIndex(0)
+                data = self.cam_combo.currentData() or (-1, "", "")
+                self.current_cam = data[0]
+                self.current_path = data[1]
+                self.current_mac = data[2]
+                self.gige_ip_edit.setText(self.current_path)
+                self.gige_mac_edit.setText(self.current_mac)
+                self.path_label.setText(f"Path: {self.current_path}")
         else:
-            for idx, label, path in self.cameras:
-                display = f"{label}   ({path})"
-                self.cam_combo.addItem(display, (idx, path))
-            self.cam_combo.setCurrentIndex(0)
-            data = self.cam_combo.currentData() or (0, "")
-            self.current_cam = data[0]
-            self.current_path = data[1]
-            self.path_label.setText(f"Path: {self.current_path}")
+            self.gige_group.setVisible(False)
+            self.cam_combo.setEnabled(True)
+            cam_list = self.cameras
+            if not cam_list:
+                self.cam_combo.addItem("No cameras found", (-1, ""))
+                self.status_lbl.setText("No V4L2 cameras detected")
+                self.path_label.setText("Path: —")
+                self.current_cam = -1
+                self.current_path = ""
+            else:
+                for idx, label, path in cam_list:
+                    display = f"{label}   ({path})"
+                    self.cam_combo.addItem(display, (idx, path))
+                self.cam_combo.setCurrentIndex(0)
+                data = self.cam_combo.currentData() or (0, "")
+                self.current_cam = data[0]
+                self.current_path = data[1]
+                self.path_label.setText(f"Path: {self.current_path}")
         self.cam_combo.blockSignals(False)
 
-    def _refresh_cameras_if_needed(self):
-        if self.streaming:
+    def _on_cam_type_changed(self, _idx):
+        data = self.cam_type_combo.currentData()
+        if not data:
             return
-        fresh = list_usb_cameras()
-        if fresh != self.cameras:
-            self.cameras = fresh
-            self._populate_cameras()
+        self.cam_type = data
+        if self.streaming:
+            self._stop_stream()
+        self._update_toggle_style()
+        # Refresh discovery for the newly selected type
+        if self.cam_type == "gige":
+            self._discover_gige_cameras()
+        self._populate_cameras()
+        # Sync the IP/MAC edit fields with the current selection
+        if self.cam_type == "gige" and self.gige_cameras:
+            self.gige_ip_edit.setText(self.current_path)
+            self.gige_mac_edit.setText(self.current_mac)
+        if self.cam_type == "image" and self.last_raw is not None:
+            self._render_still()
+
+    def _discover_gige_cameras(self):
+        """Re-discover GigE cameras on the network."""
+        if not _HAS_ARAVIS:
+            self.gige_refresh_lbl.setText("Aravis not installed")
+            return
+        self.gige_refresh_lbl.setText("Discovering...")
+        QTimer.singleShot(50, self._do_discover_gige)
+
+    def _do_discover_gige(self):
+        self.gige_cameras = list_gige_cameras()
+        self._populate_cameras()
+        count = len(self.gige_cameras)
+        if count:
+            self.gige_refresh_lbl.setText(f"{count} GigE camera(s) found")
+        else:
+            self.gige_refresh_lbl.setText("No GigE cameras found")
+
+    def _refresh_cameras_if_needed(self):
+        if self.streaming or self.cam_type == "image":
+            return
+        if self.cam_type == "gige":
+            # Periodic rediscovery for GigE (slower, network-based)
+            fresh = list_gige_cameras() if _HAS_ARAVIS else []
+            if fresh != self.gige_cameras:
+                self.gige_cameras = fresh
+                self._populate_cameras()
+        else:
+            fresh = list_usb_cameras()
+            if fresh != self.cameras:
+                self.cameras = fresh
+                self._populate_cameras()
 
     def _on_cam_changed(self, _idx):
         data = self.cam_combo.currentData()
-        if isinstance(data, (list, tuple)) and len(data) >= 2:
-            new_idx, new_path = data[0], data[1]
+        if self.cam_type == "gige":
+            if isinstance(data, (list, tuple)) and len(data) >= 3:
+                new_idx, new_path, new_mac = data[0], data[1], data[2]
+            else:
+                new_idx, new_path, new_mac = (-1, "", "")
         else:
-            new_idx, new_path = (data if data is not None else 0), ""
+            if isinstance(data, (list, tuple)) and len(data) >= 2:
+                new_idx, new_path = data[0], data[1]
+                new_mac = ""
+            else:
+                new_idx, new_path, new_mac = (0, "", "")
         if self.streaming:
             if new_idx is not None and new_idx != self.current_cam:
                 self.current_cam = new_idx
                 self.current_path = new_path
+                self.current_mac = new_mac
+                self.gige_ip_edit.setText(new_path)
+                self.gige_mac_edit.setText(new_mac)
                 self.path_label.setText(f"Path: {new_path}")
                 self._restart_stream()
         else:
             self.current_cam = new_idx
             self.current_path = new_path
+            self.current_mac = new_mac
+            self.gige_ip_edit.setText(new_path)
+            self.gige_mac_edit.setText(new_mac)
             self.path_label.setText(f"Path: {new_path}")
 
     def _on_panel_params(self, idx: int, params: dict):
@@ -1450,7 +1928,12 @@ class MainWindow(QMainWindow):
 
     def _update_worker(self):
         if self.streaming and self.worker:
-            self.worker.update_settings(self.current_cam, self.pipeline, self.selected_idx)
+            if self.cam_type == "gige":
+                self.worker.update_settings(
+                    self.current_path, self.current_mac, self.pipeline, self.selected_idx
+                )
+            else:
+                self.worker.update_settings(self.current_cam, self.pipeline, self.selected_idx)
         elif not self.streaming:
             self._render_still()
 
@@ -1483,22 +1966,68 @@ class MainWindow(QMainWindow):
         else:
             self.size_label.setText(f"{qimg.height()} × {qimg.width()}")
 
+    def _browse_image_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Still Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp);;All Files (*)",
+        )
+        if path:
+            self.load_image_file(path)
+
+    def load_image_file(self, path: str) -> bool:
+        """Load a still image from disk into last_raw and switch to Still Image mode."""
+        if not path or not os.path.isfile(path):
+            QMessageBox.warning(self, "opencam", f"Image file not found:\n{path}")
+            return False
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            QMessageBox.warning(self, "opencam", f"Failed to decode image:\n{path}")
+            return False
+        if self.streaming:
+            self._stop_stream()
+        self.still_image_path = os.path.abspath(path)
+        self.last_raw = img
+        self.cam_type = "image"
+        idx = self.cam_type_combo.findData("image")
+        if idx >= 0 and self.cam_type_combo.currentIndex() != idx:
+            self.cam_type_combo.blockSignals(True)
+            self.cam_type_combo.setCurrentIndex(idx)
+            self.cam_type_combo.blockSignals(False)
+        self._update_toggle_style()
+        self._populate_cameras()
+        self._render_still()
+        return True
+
     def _toggle_stream(self):
+        if self.cam_type == "image":
+            return
         if self.streaming:
             self._stop_stream()
         else:
             self._start_stream()
 
     def _start_stream(self):
-        if not self.cameras or self.current_cam is None or self.current_cam < 0:
-            QMessageBox.warning(self, "opencam", "No camera selected.")
-            return
+        if self.cam_type == "gige":
+            if not self.current_path:
+                QMessageBox.warning(self, "opencam", "No GigE camera IP configured.")
+                return
+        else:
+            if not self.cameras or self.current_cam is None or self.current_cam < 0:
+                QMessageBox.warning(self, "opencam", "No camera selected.")
+                return
 
         self.streaming = True
         self._update_toggle_style()
         self.status_lbl.setText("Streaming...")
 
-        self.worker = CameraWorker(self.current_cam, self.pipeline, self.selected_idx)
+        if self.cam_type == "gige":
+            self.worker = GigECameraWorker(
+                self.current_path, self.current_mac, self.pipeline, self.selected_idx
+            )
+        else:
+            self.worker = CameraWorker(self.current_cam, self.pipeline, self.selected_idx)
         self.thread = QThread()
         self.worker.moveToThread(self.thread)
 
@@ -1510,7 +2039,12 @@ class MainWindow(QMainWindow):
 
         self.thread.start()
         # initial update already passed via ctor; safe to call again
-        self.worker.update_settings(self.current_cam, self.pipeline, self.selected_idx)
+        if self.cam_type == "gige":
+            self.worker.update_settings(
+                self.current_path, self.current_mac, self.pipeline, self.selected_idx
+            )
+        else:
+            self.worker.update_settings(self.current_cam, self.pipeline, self.selected_idx)
 
     def _restart_stream(self):
         self._stop_stream()
@@ -1562,6 +2096,8 @@ class MainWindow(QMainWindow):
             self.status_lbl.setText(f"{fps:.1f} fps  •  {self._cam_label()}")
 
     def _cam_label(self) -> str:
+        if self.cam_type == "gige":
+            return self.current_path
         for item in self.cameras:
             if item[0] == self.current_cam:
                 return item[1].split(":", 1)[-1].strip()[:22]
@@ -1603,6 +2139,8 @@ def main():
 
     win = MainWindow()
     win.show()
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        win.load_image_file(sys.argv[1])
     sys.exit(app.exec())
 
 
